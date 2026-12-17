@@ -382,14 +382,14 @@ function M._run_in_background(task, on_done, timeout)
     UIManager:scheduleIn(BG_POLL_INTERVAL, poll)
 end
 
--- macOS defaults off: a forked-but-not-exec'd child crashes in Network.framework
--- on its first DNS lookup. Android defaults off until a fork there is verified.
+-- macOS defaults off: a forked-but-not-exec'd child can crash in Network.framework
+-- on its first DNS lookup.
 function M.background_push_enabled(setting, platform)
     if setting ~= nil then
         return setting
     end
-    platform = platform or { os = jit.os, is_android = require("device"):isAndroid() }
-    return platform.os == "Linux" and not platform.is_android
+    platform = platform or { os = jit.os }
+    return platform.os == "Linux"
 end
 
 -- The child has no UI loop, so it must use a backend that syncs
@@ -425,6 +425,15 @@ function M.push_progress_bg(widget, json_path, on_complete)
     end
 
     M._run_in_background(function()
+        if require("device"):isAndroid() then
+            -- SyncService's connectivity checks call into Android through JNI.
+            -- The forked worker has no Java runtime it can safely use. Let the
+            -- actual request report a lost connection instead.
+            local NetworkMgr = require("ui/network/manager")
+            local function use_current_connection() return false end
+            NetworkMgr.willRerunWhenConnected = use_current_connection
+            NetworkMgr.willRerunWhenOnline = use_current_connection
+        end
         local sync_success = false
         logger.dbg("AnnotationSync: push_progress_bg: calling SyncService.sync for " .. json_path)
         confirmed_sync(SyncServiceAdapter, server, json_path, "push_progress_bg",
@@ -432,17 +441,12 @@ function M.push_progress_bg(widget, json_path, on_complete)
                 return M._sync_progress_callback(widget, local_file, cached_file, income_file)
             end, true, function(success) sync_success = success end)
         return sync_success and "ok" or "failed"
-    end, function(result, timed_out)
+    end, function(result)
         if result ~= "ok" then
             logger.info("AnnotationSync: background progress sync failed: " .. tostring(result))
         end
-        -- A crashed child never ran the round trip, so retry it here. A timeout
-        -- means the network likely hangs, and retrying would freeze the UI on it.
-        if result == nil and not timed_out then
-            logger.info("AnnotationSync: retrying progress sync in-process")
-            M.push_progress(widget, json_path, on_complete)
-            return
-        end
+        -- A failed worker may already have reached the server. Keep later
+        -- attempts in the worker so a retry cannot stall the reader.
         if on_complete then
             on_complete(result == "ok")
         end

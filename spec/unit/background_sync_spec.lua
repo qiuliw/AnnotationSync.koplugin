@@ -106,6 +106,33 @@ describe("Background Sync Behavior", function()
         assert.spy(mock_widget.ui.cloudstorage.sync).was_not_called()
     end)
 
+    it("uses the existing connection without asking Android for network state in the child", function()
+        local Device = require("device")
+        local NetworkMgr = require("ui/network/manager")
+        local is_android = Device.isAndroid
+        local when_connected = NetworkMgr.willRerunWhenConnected
+        local when_online = NetworkMgr.willRerunWhenOnline
+        finally(function()
+            Device.isAndroid = is_android
+            NetworkMgr.willRerunWhenConnected = when_connected
+            NetworkMgr.willRerunWhenOnline = when_online
+        end)
+        Device.isAndroid = function() return true end
+        local checked = false
+        SyncService.sync = function(_, local_path, callback)
+            assert.is_false(NetworkMgr:willRerunWhenConnected())
+            assert.is_false(NetworkMgr:willRerunWhenOnline())
+            checked = true
+            return test_utils.confirmed_upload(local_path, callback(local_path, local_path, local_path))
+        end
+
+        local success
+        remote.push_progress_bg(mock_widget, json_path, function(result) success = result end)
+
+        assert.is_true(checked)
+        assert.is_true(success)
+    end)
+
     it("push_progress_bg pushes in-process when no synchronous backend handles the server", function()
         mock_widget.settings.sync_server = { url = "/", type = "ftp" }
 
@@ -146,8 +173,8 @@ describe("Background Sync Behavior", function()
             assert.is_true(remote.background_push_enabled(nil, linux))
         end)
 
-        it("defaults to off for Android", function()
-            assert.is_false(remote.background_push_enabled(nil, android))
+        it("defaults to on for Android", function()
+            assert.is_true(remote.background_push_enabled(nil, android))
         end)
 
         it("defaults to off for macOS", function()
@@ -198,7 +225,7 @@ describe("Background Sync Behavior", function()
         assert.is_true(result)
     end)
 
-    it("push_progress_bg retries in-process once when the child crashes", function()
+    it("push_progress_bg reports failure without retrying in-process when the child crashes", function()
         remote._run_in_background = function(task, on_done)
             on_done(nil, false)
         end
@@ -208,8 +235,8 @@ describe("Background Sync Behavior", function()
             table.insert(results, success)
         end)
 
-        assert.spy(mock_widget.ui.cloudstorage.sync).was_called(1)
-        assert.are.same({ true }, results)
+        assert.spy(mock_widget.ui.cloudstorage.sync).was_not_called()
+        assert.are.same({ false }, results)
     end)
 
     it("push_progress_bg does not retry in-process after a timeout", function()
