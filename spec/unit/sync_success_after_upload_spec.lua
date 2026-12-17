@@ -76,12 +76,23 @@ describe("sync success is reported only after the upload is confirmed", function
         end,
     }
 
-    -- The background push always runs SyncService.sync in a child, so it
-    -- only exists in the synchronous shape; the child runs inline here.
     local function push_progress_bg(widget, json_path, on_complete)
         remote._run_in_background = function(task, on_done) on_done(task(), false) end
-        SyncService.sync = function(...) return widget.ui.cloudstorage.sync(nil, ...) end
         remote.push_progress_bg(widget, json_path, on_complete)
+    end
+
+    local function cloud_background(uploads)
+        local attempts = 0
+        return { providers = { webdav = {
+            downloadFile = function(_, path)
+                write(path, "{}")
+                return 200
+            end,
+            uploadFile = function()
+                attempts = attempts + 1
+                return uploads[math.min(attempts, #uploads)]
+            end,
+        } } }
     end
 
     local function run(call, provider, uploads, merge_raises)
@@ -153,5 +164,5 @@ describe("sync success is reported only after the upload is confirmed", function
             describe_contract(call_name .. " via " .. provider_name .. " provider", call, provider)
         end
     end
-    describe_contract("push_progress_bg via synchronous provider", push_progress_bg, providers.synchronous)
+    describe_contract("push_progress_bg via Cloud Storage WebDAV", push_progress_bg, cloud_background)
 end)

@@ -393,12 +393,56 @@ function M.background_push_enabled(setting, platform)
     return platform.is_android or platform.os == "Linux"
 end
 
--- The child has no UI loop, so it must use a backend that syncs
--- synchronously. cloudstorage.koplugin's Cloud:sync defers the whole
--- round trip to UIManager:nextTick and would silently do nothing there;
--- core SyncService.sync runs inline and handles webdav/dropbox.
-function M.has_synchronous_backend(server)
-    return has_syncservice and server ~= nil and (server.type == "webdav" or server.type == "dropbox")
+local function get_background_provider(server, cloudstorage)
+    if not server or (server.type ~= "webdav" and server.type ~= "dropbox") then return end
+    local provider = cloudstorage and cloudstorage.providers and cloudstorage.providers[server.type]
+    if provider and provider.downloadFile and provider.uploadFile
+            and (server.type ~= "dropbox" or provider.genAccessToken) then
+        return provider
+    end
+    return has_syncservice and SyncServiceAdapter or nil
+end
+
+function M.has_synchronous_backend(server, cloudstorage)
+    return get_background_provider(server, cloudstorage) ~= nil
+end
+
+-- The parent checked connectivity. Reuse the transfer portion of Cloud:sync
+-- here without provider.run's connectivity check or the UI's nextTick.
+local function push_with_cloud_provider(provider, server, json_path, sync_cb)
+    provider.base = server
+    local is_dropbox = server.type == "dropbox"
+    if is_dropbox and not provider.genAccessToken() then return false end
+
+    local ffiutil = require("ffi/util")
+    local incoming = json_path .. ".temp"
+    local cached = json_path .. ".sync"
+    local folder = (server.url or ""):gsub("/+$", "")
+    local remote_path = folder .. "/" .. ffiutil.basename(json_path)
+    local merge = log_wrapped_sync_cb("push_progress_bg", json_path, sync_cb)
+    local ok, uploaded = pcall(function()
+        for _ = 1, MAX_SYNC_CONFLICT_RETRIES do
+            os.remove(incoming)
+            local code, etag = provider.downloadFile(remote_path, incoming)
+            if code ~= 200 and code ~= 404 and not (is_dropbox and code == 409) then
+                return false
+            end
+            if not merge(json_path, cached, incoming) then return false end
+            code = provider.uploadFile(folder, json_path, etag, true)
+            if code ~= 412 then
+                return type(code) == "number" and code >= 200 and code < 300
+            end
+        end
+        return false
+    end)
+    os.remove(incoming)
+    if not ok then
+        logger.warn("AnnotationSync: background progress sync error:", uploaded)
+        return false
+    end
+    if not uploaded then return false end
+    ffiutil.copyFile(json_path, cached)
+    return upload_confirmed(json_path)
 end
 
 function M.push_progress_bg(widget, json_path, on_complete)
@@ -418,8 +462,8 @@ function M.push_progress_bg(widget, json_path, on_complete)
         return
     end
 
-    if not (M.background_push_enabled(widget.settings.progress_sync_background)
-            and M.has_synchronous_backend(server)) then
+    local background_provider = get_background_provider(server, widget.ui.cloudstorage)
+    if not (M.background_push_enabled(widget.settings.progress_sync_background) and background_provider) then
         logger.dbg("AnnotationSync: push_progress_bg: background push unavailable, pushing in-process")
         M.push_progress(widget, json_path, on_complete)
         return
@@ -427,8 +471,16 @@ function M.push_progress_bg(widget, json_path, on_complete)
 
     local is_android = require("device"):isAndroid()
     M._run_in_background(function()
+        local function merge_progress(local_file, cached_file, income_file)
+            return M._sync_progress_callback(widget, local_file, cached_file, income_file)
+        end
+        if background_provider ~= SyncServiceAdapter then
+            return push_with_cloud_provider(background_provider, server, json_path, merge_progress)
+                and "ok" or "failed"
+        end
+
         if is_android then
-            -- The parent already checked connectivity. Keep Android JNI out of the forked worker.
+            -- The legacy SyncService runs its own connectivity check.
             local NetworkMgr = require("ui/network/manager")
             local function use_current_connection() return false end
             NetworkMgr.willRerunWhenConnected = use_current_connection
@@ -437,9 +489,7 @@ function M.push_progress_bg(widget, json_path, on_complete)
         local sync_success = false
         logger.dbg("AnnotationSync: push_progress_bg: calling SyncService.sync for " .. json_path)
         confirmed_sync(SyncServiceAdapter, server, json_path, "push_progress_bg",
-            function(local_file, cached_file, income_file)
-                return M._sync_progress_callback(widget, local_file, cached_file, income_file)
-            end, true, function(success) sync_success = success end)
+            merge_progress, true, function(success) sync_success = success end)
         return sync_success and "ok" or "failed"
     end, function(result, timed_out)
         if result ~= "ok" then

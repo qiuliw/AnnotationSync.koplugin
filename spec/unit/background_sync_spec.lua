@@ -97,13 +97,63 @@ describe("Background Sync Behavior", function()
         assert.spy(Trapper.dismissableRunInSubprocess).was_not_called()
     end)
 
-    it("push_progress_bg uses SyncService in the child, not the deferred cloudstorage sync", function()
-        -- cloudstorage.koplugin's Cloud:sync defers its work to UIManager:nextTick,
-        -- which never runs in a subprocess without a UI loop.
+    it("push_progress_bg uses SyncService when Cloud Storage has no transfer provider", function()
         remote.push_progress_bg(mock_widget, json_path, function() end)
 
         assert.spy(SyncService.sync).was_called(1)
         assert.spy(mock_widget.ui.cloudstorage.sync).was_not_called()
+    end)
+
+    it("push_progress_bg uses Cloud Storage WebDAV with a fresh ETag on conflict", function()
+        local gets = 0
+        local webdav = {
+            run = spy.new(function() error("the worker must not check connectivity") end),
+            downloadFile = function(path)
+                assert.are.equal("/books/dummy.json", path)
+                gets = gets + 1
+                return 200, "etag-" .. gets
+            end,
+            uploadFile = spy.new(function(folder, path, etag)
+                assert.are.equal("/books", folder)
+                assert.are.equal(json_path, path)
+                assert.are.equal("etag-" .. gets, etag)
+                return gets == 1 and 412 or 201
+            end),
+        }
+        mock_widget.ui.cloudstorage.providers = { webdav = webdav }
+        mock_widget.settings.sync_server.url = "/books/"
+
+        local result
+        remote.push_progress_bg(mock_widget, json_path, function(success) result = success end)
+        assert.is_true(result)
+        assert.are.equal(2, gets)
+        assert.spy(webdav.uploadFile).was_called(2)
+        assert.spy(webdav.run).was_not_called()
+        assert.spy(SyncService.sync).was_not_called()
+        assert.spy(mock_widget.ui.cloudstorage.sync).was_not_called()
+    end)
+
+    it("push_progress_bg authenticates Cloud Storage Dropbox in the worker", function()
+        local dropbox = {
+            genAccessToken = spy.new(function() return true end),
+            downloadFile = function(path)
+                assert.are.equal("/dummy.json", path)
+                return 409
+            end,
+            uploadFile = function(folder, _, _, overwrite)
+                assert.are.equal("", folder)
+                assert.is_true(overwrite)
+                return 200
+            end,
+        }
+        mock_widget.ui.cloudstorage.providers = { dropbox = dropbox }
+        mock_widget.settings.sync_server = { type = "dropbox", url = "/" }
+
+        local result
+        remote.push_progress_bg(mock_widget, json_path, function(success) result = success end)
+        assert.is_true(result)
+        assert.spy(dropbox.genAccessToken).was_called(1)
+        assert.spy(SyncService.sync).was_not_called()
     end)
 
     it("push_progress_bg pushes in-process when no synchronous backend handles the server", function()
